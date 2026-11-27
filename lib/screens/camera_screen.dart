@@ -1,6 +1,8 @@
 import 'dart:io';
+
 import 'package:camera/camera.dart';
 import 'package:flutter/material.dart';
+
 import '../services/dataset_service.dart';
 
 class CameraScreen extends StatefulWidget {
@@ -19,10 +21,13 @@ class CameraScreen extends StatefulWidget {
 
 class _CameraScreenState extends State<CameraScreen> {
   CameraController? controller;
-  XFile? captured;
+
+  final List<XFile> _captured = [];
+
   bool initializing = true;
   bool takingPhoto = false;
   bool saving = false;
+
   String? error;
 
   @override
@@ -34,70 +39,200 @@ class _CameraScreenState extends State<CameraScreen> {
   Future<void> _initializeCamera() async {
     try {
       final cameras = await availableCameras();
-      if (cameras.isEmpty) throw Exception('No camera was found.');
-      final back = cameras.where(
+
+      if (cameras.isEmpty) {
+        throw Exception('No se encontró ninguna cámara.');
+      }
+
+      final backCamera = cameras.where(
         (camera) => camera.lensDirection == CameraLensDirection.back,
       );
-      final selected = back.isNotEmpty ? back.first : cameras.first;
-      final next = CameraController(
-        selected,
+
+      final selectedCamera =
+          backCamera.isNotEmpty ? backCamera.first : cameras.first;
+
+      final newController = CameraController(
+        selectedCamera,
         ResolutionPreset.max,
         enableAudio: false,
         imageFormatGroup: ImageFormatGroup.jpeg,
       );
-      await next.initialize();
+
+      await newController.initialize();
+
       if (!mounted) {
-        await next.dispose();
+        await newController.dispose();
         return;
       }
+
       setState(() {
-        controller = next;
+        controller = newController;
         initializing = false;
       });
     } catch (e) {
+      if (!mounted) return;
+
+      setState(() {
+        error = e.toString();
+        initializing = false;
+      });
+    }
+  }
+
+  Future<void> _capture() async {
+    final camera = controller;
+
+    if (camera == null ||
+        !camera.value.isInitialized ||
+        takingPhoto ||
+        saving) {
+      return;
+    }
+
+    setState(() {
+      takingPhoto = true;
+    });
+
+    try {
+      final photo = await camera.takePicture();
+
+      if (!mounted) return;
+
+      setState(() {
+        _captured.add(photo);
+      });
+    } catch (e) {
+      if (!mounted) return;
+
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text('Error al tomar la fotografía: $e'),
+        ),
+      );
+    } finally {
       if (mounted) {
         setState(() {
-          error = e.toString();
-          initializing = false;
+          takingPhoto = false;
         });
       }
     }
   }
 
-  Future<void> _capture() async {
-    final cam = controller;
-    if (cam == null || !cam.value.isInitialized || takingPhoto) return;
-    setState(() => takingPhoto = true);
-    try {
-      final photo = await cam.takePicture();
-      if (mounted) setState(() => captured = photo);
-    } catch (e) {
-      _show('Could not take photo: $e');
-    } finally {
-      if (mounted) setState(() => takingPhoto = false);
-    }
+  void _removePhoto(int index) {
+    if (saving) return;
+
+    setState(() {
+      _captured.removeAt(index);
+    });
   }
 
-  Future<void> _save() async {
-    if (captured == null || saving) return;
-    setState(() => saving = true);
+  Future<void> _saveAll() async {
+    if (_captured.isEmpty || saving || takingPhoto) return;
+
+    setState(() {
+      saving = true;
+    });
+
+    int savedCount = 0;
+
     try {
-      final bytes = await captured!.readAsBytes();
-      await widget.dataset.savePhoto(category: widget.category, bytes: bytes);
+      while (_captured.isNotEmpty) {
+        final photo = _captured.first;
+
+        final bytes = await photo.readAsBytes();
+
+        // Parámetros nombrados, como exige DatasetService.
+        await widget.dataset.savePhoto(
+          category: widget.category,
+          bytes: bytes,
+        );
+
+        if (!mounted) return;
+
+        setState(() {
+          _captured.removeAt(0);
+        });
+
+        savedCount++;
+      }
+
       if (!mounted) return;
-      _show('Photo saved to ${widget.category}.');
+
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            '$savedCount fotografías guardadas en ${widget.category}.',
+          ),
+        ),
+      );
+
       Navigator.of(context).pop();
     } catch (e) {
-      _show('Could not save photo: $e');
+      if (!mounted) return;
+
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            'Error al guardar. '
+            'Guardadas: $savedCount. '
+            'Pendientes: ${_captured.length}. '
+            'Error: $e',
+          ),
+          duration: const Duration(seconds: 5),
+        ),
+      );
     } finally {
-      if (mounted) setState(() => saving = false);
+      if (mounted) {
+        setState(() {
+          saving = false;
+        });
+      }
     }
   }
 
-  void _show(String message) {
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(content: Text(message)),
+  Future<bool> _confirmLeave() async {
+    if (_captured.isEmpty) return true;
+
+    if (saving) return false;
+
+    final shouldLeave = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) {
+        return AlertDialog(
+          title: const Text('¿Descartar fotografías?'),
+          content: Text(
+            'Tienes ${_captured.length} fotografías sin guardar. '
+            'Si sales ahora, se perderán.',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () {
+                Navigator.of(dialogContext).pop(false);
+              },
+              child: const Text('CONTINUAR'),
+            ),
+            TextButton(
+              onPressed: () {
+                Navigator.of(dialogContext).pop(true);
+              },
+              child: const Text('DESCARTAR'),
+            ),
+          ],
+        );
+      },
     );
+
+    return shouldLeave ?? false;
+  }
+
+  Future<void> _handleBack() async {
+    if (saving) return;
+
+    final canLeave = await _confirmLeave();
+
+    if (canLeave && mounted) {
+      Navigator.of(context).pop();
+    }
   }
 
   @override
@@ -108,113 +243,240 @@ class _CameraScreenState extends State<CameraScreen> {
 
   @override
   Widget build(BuildContext context) {
-    final cam = controller;
-    return Scaffold(
-      backgroundColor: Colors.black,
-      appBar: AppBar(
-        backgroundColor: Colors.black,
-        foregroundColor: Colors.white,
-        title: Text(widget.category),
-      ),
-      body: SafeArea(
-        child: Column(
-          children: [
-            Expanded(
-              child: Center(
-                child: initializing
-                    ? const CircularProgressIndicator(color: Colors.white)
-                    : error != null
-                        ? Padding(
-                            padding: const EdgeInsets.all(24),
-                            child: Text(error!,
-                                style: const TextStyle(color: Colors.white)),
-                          )
-                        : captured != null
-                            ? InteractiveViewer(
-                                child: Image.file(
-                                  File(captured!.path),
-                                  fit: BoxFit.contain,
-                                  width: double.infinity,
-                                  height: double.infinity,
-                                ),
-                              )
-                            : (cam != null && cam.value.isInitialized)
-                                ? CameraPreview(cam)
-                                : const Text('Camera unavailable',
-                                    style: TextStyle(color: Colors.white)),
-              ),
-            ),
-            Container(
-              width: double.infinity,
-              padding: const EdgeInsets.fromLTRB(20, 18, 20, 22),
-              decoration: const BoxDecoration(
-                color: Color(0xFF111111),
-                border: Border(top: BorderSide(color: Colors.white12)),
-              ),
-              child: captured == null
-                  ? Column(
-                      children: [
-                        const Text('Position one object in the frame',
-                            style: TextStyle(color: Colors.white70)),
-                        const SizedBox(height: 18),
-                        GestureDetector(
-                          onTap: initializing || error != null || takingPhoto
-                              ? null
-                              : _capture,
-                          child: Container(
-                            width: 78,
-                            height: 78,
-                            decoration: BoxDecoration(
-                              shape: BoxShape.circle,
-                              border: Border.all(color: Colors.white, width: 5),
-                            ),
-                            child: takingPhoto
-                                ? const Padding(
-                                    padding: EdgeInsets.all(20),
-                                    child: CircularProgressIndicator(
-                                        color: Colors.white, strokeWidth: 3),
-                                  )
-                                : const Center(
-                                    child: CircleAvatar(
-                                      radius: 29,
-                                      backgroundColor: Colors.white,
-                                    ),
-                                  ),
-                          ),
-                        ),
-                      ],
-                    )
-                  : Column(
-                      children: [
-                        const Text('Review your photograph',
-                            style: TextStyle(color: Colors.white70)),
-                        const SizedBox(height: 14),
-                        Row(
-                          children: [
-                            Expanded(
-                              child: OutlinedButton(
-                                onPressed: saving
-                                    ? null
-                                    : () => setState(() => captured = null),
-                                child: const Text('RETAKE'),
-                              ),
-                            ),
-                            const SizedBox(width: 12),
-                            Expanded(
-                              child: FilledButton(
-                                onPressed: saving ? null : _save,
-                                style: FilledButton.styleFrom(
-                                    backgroundColor: const Color(0xFF168451)),
-                                child: Text(saving ? 'SAVING…' : 'SAVE PHOTO'),
-                              ),
-                            ),
-                          ],
-                        ),
-                      ],
-                    ),
-            ),
-          ],
+    final camera = controller;
+
+    return PopScope(
+      canPop: false,
+      onPopInvokedWithResult: (didPop, result) async {
+        if (didPop) return;
+        await _handleBack();
+      },
+      child: Scaffold(
+        appBar: AppBar(
+          title: Text('Collect ${widget.category}'),
+          leading: IconButton(
+            icon: const Icon(Icons.arrow_back),
+            onPressed: saving ? null : _handleBack,
+          ),
         ),
+        body: SafeArea(
+          child: Column(
+            children: [
+              Expanded(
+                child: _buildCameraPreview(camera),
+              ),
+              _buildPhotoCounter(),
+              _buildThumbnailSection(),
+              _buildControls(),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildCameraPreview(CameraController? camera) {
+    if (initializing) {
+      return const Center(
+        child: CircularProgressIndicator(),
+      );
+    }
+
+    if (error != null) {
+      return Center(
+        child: Padding(
+          padding: const EdgeInsets.all(24),
+          child: Text(
+            'No se pudo iniciar la cámara:\n$error',
+            textAlign: TextAlign.center,
+          ),
+        ),
+      );
+    }
+
+    if (camera == null || !camera.value.isInitialized) {
+      return const Center(
+        child: Text('Cámara no disponible'),
+      );
+    }
+
+    return Container(
+      width: double.infinity,
+      color: Colors.black,
+      child: Center(
+        child: CameraPreview(camera),
+      ),
+    );
+  }
+
+  Widget _buildPhotoCounter() {
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
+      child: Row(
+        children: [
+          const Icon(Icons.photo_library_outlined),
+          const SizedBox(width: 8),
+          Text(
+            'PHOTOS READY: ${_captured.length}',
+            style: const TextStyle(
+              fontWeight: FontWeight.bold,
+              fontSize: 15,
+            ),
+          ),
+          const Spacer(),
+          if (_captured.isNotEmpty)
+            Text(
+              'Not saved yet',
+              style: TextStyle(
+                color: Colors.orange.shade800,
+                fontSize: 12,
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildThumbnailSection() {
+    if (_captured.isEmpty) {
+      return const SizedBox(
+        height: 100,
+        child: Center(
+          child: Text(
+            'Your photos will appear here',
+            style: TextStyle(color: Colors.grey),
+          ),
+        ),
+      );
+    }
+
+    return SizedBox(
+      height: 110,
+      child: ListView.builder(
+        scrollDirection: Axis.horizontal,
+        padding: const EdgeInsets.symmetric(horizontal: 12),
+        itemCount: _captured.length,
+        itemBuilder: (context, index) {
+          final photo = _captured[index];
+
+          return Container(
+            width: 82,
+            margin: const EdgeInsets.only(
+              right: 10,
+              bottom: 8,
+            ),
+            child: Stack(
+              children: [
+                Positioned.fill(
+                  child: ClipRRect(
+                    borderRadius: BorderRadius.circular(10),
+                    child: Image.file(
+                      File(photo.path),
+                      fit: BoxFit.cover,
+                    ),
+                  ),
+                ),
+                Positioned(
+                  left: 4,
+                  bottom: 4,
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 6,
+                      vertical: 3,
+                    ),
+                    decoration: BoxDecoration(
+                      color: Colors.black.withValues(alpha: 0.7),
+                      borderRadius: BorderRadius.circular(5),
+                    ),
+                    child: Text(
+                      '${index + 1}',
+                      style: const TextStyle(
+                        color: Colors.white,
+                        fontSize: 11,
+                      ),
+                    ),
+                  ),
+                ),
+                if (!saving)
+                  Positioned(
+                    right: 2,
+                    top: 2,
+                    child: GestureDetector(
+                      onTap: () => _removePhoto(index),
+                      child: Container(
+                        padding: const EdgeInsets.all(3),
+                        decoration: const BoxDecoration(
+                          color: Colors.red,
+                          shape: BoxShape.circle,
+                        ),
+                        child: const Icon(
+                          Icons.close,
+                          size: 15,
+                          color: Colors.white,
+                        ),
+                      ),
+                    ),
+                  ),
+              ],
+            ),
+          );
+        },
+      ),
+    );
+  }
+
+  Widget _buildControls() {
+    final cameraReady = controller != null && controller!.value.isInitialized;
+
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 8, 16, 16),
+      child: Column(
+        children: [
+          SizedBox(
+            width: double.infinity,
+            height: 58,
+            child: ElevatedButton.icon(
+              onPressed: cameraReady && !takingPhoto && !saving && error == null
+                  ? _capture
+                  : null,
+              icon: takingPhoto
+                  ? const SizedBox(
+                      width: 20,
+                      height: 20,
+                      child: CircularProgressIndicator(
+                        strokeWidth: 2,
+                      ),
+                    )
+                  : const Icon(Icons.camera_alt),
+              label: Text(
+                takingPhoto ? 'TAKING PHOTO...' : 'TAKE PHOTO',
+              ),
+            ),
+          ),
+          const SizedBox(height: 10),
+          SizedBox(
+            width: double.infinity,
+            height: 54,
+            child: FilledButton.icon(
+              onPressed: _captured.isNotEmpty && !saving && !takingPhoto
+                  ? _saveAll
+                  : null,
+              icon: saving
+                  ? const SizedBox(
+                      width: 20,
+                      height: 20,
+                      child: CircularProgressIndicator(
+                        strokeWidth: 2,
+                        color: Colors.white,
+                      ),
+                    )
+                  : const Icon(Icons.save_alt),
+              label: Text(
+                saving ? 'SAVING...' : 'SAVE ALL (${_captured.length})',
+              ),
+            ),
+          ),
+        ],
       ),
     );
   }
